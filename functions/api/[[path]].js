@@ -13,7 +13,7 @@ export async function onRequest({request,env}){
  try{
   const path=new URL(request.url).pathname.replace(/^\/api\//,''),now=Date.now();
   const b=request.method==='POST'?await request.json().catch(()=>({})):{};
-  const notify=m=>run('INSERT INTO notifications(message,at) VALUES(?,?)',m,now);
+  const notify=async(m,sid=null)=>{try{await run('INSERT INTO notifications(message,at,staff_id) VALUES(?,?,?)',m,now,sid)}catch(e){await run('INSERT INTO notifications(message,at) VALUES(?,?)',m,now)}};
   const fine=(s,amt,why)=>run('INSERT INTO fines(staff_id,staff_name,amount,reason,at) VALUES(?,?,?,?,?)',s.id,s.name,amt,why,now);
 
   if(path==='login'){
@@ -46,7 +46,7 @@ export async function onRequest({request,env}){
      sessions:await all('SELECT s.*,t.name FROM sessions s JOIN staff t ON t.id=s.staff_id ORDER BY s.id DESC LIMIT 100'),
      breaks:await all('SELECT * FROM breaks WHERE session_id IN (SELECT id FROM (SELECT id FROM sessions ORDER BY id DESC LIMIT 100))'),
      fines:await all('SELECT * FROM fines ORDER BY id DESC LIMIT 200'),
-     notifs:await all('SELECT * FROM notifications ORDER BY id DESC LIMIT 60'),
+     notifs:await all('SELECT * FROM notifications ORDER BY id DESC LIMIT 300'),
      unseen:(await one('SELECT COUNT(*) c FROM notifications WHERE seen=0')).c});
    }
    if(path==='staff/add'||path==='staff/update'){
@@ -86,6 +86,18 @@ export async function onRequest({request,env}){
     if(b.staff_id)await run('DELETE FROM fines WHERE staff_id=?',b.staff_id);else await run('DELETE FROM fines');
     return J({ok:1});
    }
+   if(path==='report'){
+    const sid=+b.staff_id||0,f=+b.from||0,t=+b.to||now,w='(?=0 OR staff_id=?)';
+    return J({now,
+     sessions:await all('SELECT s.*,t.name FROM sessions s JOIN staff t ON t.id=s.staff_id WHERE s.punch_in>=? AND s.punch_in<=? AND (?=0 OR s.staff_id=?) ORDER BY s.punch_in DESC LIMIT 1000',f,t,sid,sid),
+     breaks:await all('SELECT * FROM breaks WHERE session_id IN (SELECT id FROM sessions WHERE punch_in>=? AND punch_in<=? AND '+w+')',f,t,sid,sid),
+     fines:await all('SELECT * FROM fines WHERE at>=? AND at<=? AND '+w+' ORDER BY id DESC',f,t,sid,sid)});
+   }
+   if(path==='notif/delete'){await run('DELETE FROM notifications WHERE id=?',b.id);return J({ok:1})}
+   if(path==='notif/clear'){
+    if(b.staff_id)await run('DELETE FROM notifications WHERE staff_id=?',b.staff_id);else await run('DELETE FROM notifications');
+    return J({ok:1});
+   }
    if(path==='notif/seen'){await run('UPDATE notifications SET seen=1');return J({ok:1})}
    return J({error:'Not found'},404);
   }
@@ -111,14 +123,14 @@ export async function onRequest({request,env}){
    const late=(!sameDay&&hm(t)>hm(s.duty_start))?1:0;
    await run('INSERT INTO sessions(staff_id,punch_in,late) VALUES(?,?,?)',s.id,now,late);
    if(late)await fine(s,1000,'Late punch in (duty starts '+s.duty_start+')');
-   await notify(s.name+' punched in'+(late?' (LATE, Tk 1000 fine)':''));
+   await notify(s.name+' punched in'+(late?' (LATE, Tk 1000 fine)':''),s.id);
    return J({ok:1});
   }
   if(!cur)return E('You are not punched in.');
   if(path==='punch/out'){
    if(ob)return E('End your current break first.');
    await run('UPDATE sessions SET punch_out=? WHERE id=?',now,cur.id);
-   await notify(s.name+' punched out');
+   await notify(s.name+' punched out',s.id);
    return J({ok:1});
   }
   if(path==='break/start'){
@@ -128,7 +140,7 @@ export async function onRequest({request,env}){
    if(left>0)return E('You cannot take a break yet. Wait '+Math.ceil(left/60000)+' more minute(s) (1 hour after punch in or after your last break).');
    if(!LIM[b.type])return E('Invalid break type.');
    await run('INSERT INTO breaks(session_id,type,started) VALUES(?,?,?)',cur.id,b.type,now);
-   await notify(s.name+' started '+LN[b.type]);
+   await notify(s.name+' started '+LN[b.type],s.id);
    return J({ok:1});
   }
   if(path==='break/end'){
@@ -137,8 +149,8 @@ export async function onRequest({request,env}){
    await run('UPDATE breaks SET ended=? WHERE id=?',now,ob.id);
    if(mins>lim){
     await fine(s,500,LN[ob.type]+' exceeded '+lim+' min limit (took '+took+' min)');
-    await notify(s.name+' ended '+LN[ob.type]+' after '+took+' min (over limit, Tk 500 fine)');
-   }else await notify(s.name+' ended '+LN[ob.type]+' ('+took+' min)');
+    await notify(s.name+' ended '+LN[ob.type]+' after '+took+' min (over limit, Tk 500 fine)',s.id);
+   }else await notify(s.name+' ended '+LN[ob.type]+' ('+took+' min)',s.id);
    return J({ok:1,fined:mins>lim});
   }
   return J({error:'Not found'},404);
